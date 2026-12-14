@@ -53,7 +53,7 @@ button{cursor:pointer}
 .kick{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:13px;color:var(--soft);font-weight:500}
 .kick b{color:var(--ink);font-weight:700}
 .kick .fl{width:14px;height:14px;fill:var(--ink)}
-.sync{margin-left:auto;display:inline-flex;gap:5px;align-items:center;font-size:12px;background:var(--card);border:1px solid var(--line);padding:3px 9px;border-radius:99px}
+.sync{margin-left:auto;color:inherit;font-family:inherit;min-height:32px;display:inline-flex;gap:5px;align-items:center;font-size:12px;background:var(--card);border:1px solid var(--line);padding:3px 9px;border-radius:99px}
 .frame{display:inline-block;margin:22px 0 6px 6px;padding:4px 14px;border:1.5px dashed var(--ink);position:relative;font-size:clamp(24px,7vw,32px);line-height:1.15;letter-spacing:-.02em}
 .frame b{font-weight:700}
 .frame i{position:absolute;width:9px;height:9px;background:var(--ink)}
@@ -202,6 +202,10 @@ input[type=date].in{min-height:48px;-webkit-appearance:none;appearance:none}
 <div class="scrim" id="scrim" data-act="close"></div>
 <div class="sheet" id="sheet" role="dialog" aria-modal="true"></div>
 <div class="toast" id="toast" role="status"><span></span><button data-act="undo"></button></div>
+<script src="firebase-config.js"></script>
+<script src="vendor/firebase-app-compat.js"></script>
+<script src="vendor/firebase-auth-compat.js"></script>
+<script src="vendor/firebase-firestore-compat.js"></script>
 <script>
 {
 const $=s=>document.querySelector(s);
@@ -278,31 +282,73 @@ function delTask(id){delete tasks[id];persist();write(id,null);render()}
 function saveSubjects(){persist();write('__subjects',{subjects});render()}
 
 /* cloud sync */
-(async()=>{
+let unsubs=[],fbUser=null;
+function connect(m,c,label){
+  for(const u of unsubs)u();unsubs=[];synced=false;meta=m;col=c;
+  let gT=false,gM=false;status='wait';paintSync();
+  const tm=setTimeout(()=>{if(!synced){status='wait';paintSync()}},10000);
+  const ready=()=>{if(synced||!gT||!gM)return;synced=true;clearTimeout(tm);
+    const p=pending;pending={};LS.set('bt.pending',pending);LS.set('bt.cloud',true);
+    for(const id in p){if(id==='__subjects')write(id,{subjects});else write(id,p[id]&&tasks[id]?tasks[id]:null)}
+    status='cloud';paintSync()};
+  unsubs.push(c.onSnapshot(s=>{
+    const next={};for(const d of s.docs){const v=d.data();if(v&&v.title!=null)next[d.id]={...v,id:d.id}}
+    for(const id in pending){if(id==='__subjects')continue;if(pending[id]&&tasks[id])next[id]=tasks[id];else delete next[id]}
+    tasks=next;persist();if(!s.metadata.fromCache)gT=true;ready();render();
+  },()=>{clearTimeout(tm);status='local';paintSync()}));
+  unsubs.push(m.onSnapshot(s=>{
+    if(!pending.__subjects&&s.exists){const v=s.data();if(v&&Array.isArray(v.subjects)&&v.subjects.length)subjects=v.subjects.map(x=>({...x}))}
+    persist();if(!s.metadata.fromCache)gM=true;ready();render();
+  },()=>{}));
+}
+function disconnect(){for(const u of unsubs)u();unsubs=[];synced=false;meta=col=null;status='local';
+  for(const id in tasks)pending[id]=1;pending.__subjects=1;LS.set('bt.pending',pending);LS.set('bt.cloud',false);paintSync()}
+const FB=window.FB_CONFIG&&window.firebase?window.firebase:null;
+if(FB){
+  try{
+    FB.initializeApp(window.FB_CONFIG);
+    const fs=FB.firestore();
+    FB.auth().onAuthStateChanged(u=>{fbUser=u;
+      if(u){const m=fs.doc('users/'+u.uid);connect(m,m.collection('tasks'))}
+      else if(meta)disconnect();
+      else{status='local';paintSync()}
+      if($('#af'))accountSheet();
+    });
+  }catch(e){}
+}else (async()=>{
   try{
     const cl=window.claude;if(!cl||!cl.use)return;
     const [u,db]=await Promise.all([cl.use('user'),cl.use('db')]);
     const me=u&&await u.id();if(!db||!me)return;
-    meta=db.doc('data/users/'+me+'/meta');col=meta.collection('tasks');
-    let gT=false,gM=false;
-    const tm=setTimeout(()=>{if(!synced){status='wait';paintSync()}},10000);
-    const ready=()=>{if(synced||!gT||!gM)return;synced=true;clearTimeout(tm);
-      const p=pending;pending={};LS.set('bt.pending',pending);LS.set('bt.cloud',true);
-      for(const id in p){if(id==='__subjects')write(id,{subjects});else write(id,p[id]&&tasks[id]?tasks[id]:null)}
-      status='cloud';paintSync()};
-    col.onSnapshot(s=>{
-      const next={};for(const d of s.docs){const v=d.data();if(v&&v.title!=null)next[d.id]={...v,id:d.id}}
-      for(const id in pending){if(id==='__subjects')continue;if(pending[id]&&tasks[id])next[id]=tasks[id];else delete next[id]}
-      tasks=next;persist();if(!s.metadata.fromCache)gT=true;ready();render();
-    },()=>{clearTimeout(tm);status='local';paintSync()});
-    meta.onSnapshot(s=>{
-      if(!pending.__subjects&&s.exists){const v=s.data();if(v&&Array.isArray(v.subjects)&&v.subjects.length)subjects=v.subjects.map(x=>({...x}))}
-      persist();if(!s.metadata.fromCache)gM=true;ready();render();
-    },()=>{});
+    const m=db.doc('data/users/'+me+'/meta');connect(m,m.collection('tasks'));
   }catch(e){}
 })();
 function paintSync(){const el=$('#sync');if(el)el.innerHTML=syncHTML()}
-const syncHTML=()=>status==='cloud'?ic('cloud')+'guardado en tu cuenta':status==='wait'?ic('cloud')+'conectando…':ic('phone')+'en este teléfono';
+const syncHTML=()=>status==='cloud'?ic('cloud')+(FB?'sincronizado':'guardado en tu cuenta'):status==='wait'?ic('cloud')+'conectando…':ic('phone')+(FB?'sincronizar':'en este teléfono');
+const AUTHERR={'auth/invalid-email':'ese correo no parece válido','auth/missing-password':'escribe tu contraseña','auth/weak-password':'la contraseña necesita al menos 6 caracteres','auth/email-already-in-use':'ese correo ya tiene cuenta, toca «entrar»','auth/invalid-credential':'correo o contraseña incorrectos','auth/wrong-password':'correo o contraseña incorrectos','auth/user-not-found':'no hay cuenta con ese correo, toca «crear cuenta»','auth/too-many-requests':'demasiados intentos, espera un ratito','auth/network-request-failed':'no hay internet ahora mismo'};
+function accountSheet(msg){
+  if(!FB)return;
+  const u=fbUser;
+  openSheet(`<form id="af"><h2>${u?'tu cuenta':'sincronizar'}${star('')}<button type="button" data-act="close" aria-label="Cerrar">${ic('x')}</button></h2>
+${u?`<p><span class="bluehl">conectada como <b>${esc(u.email)}</b></span></p><p style="color:var(--soft)">Tus tareas se guardan en la nube y aparecen en cada aparato donde entres con este correo.</p>
+<div class="row"><button type="button" class="btn ghost" data-act="logout">cerrar sesión</button><button type="button" class="btn" data-act="close">${ic('check')}listo</button></div>`
+:`<p style="color:var(--soft);margin-top:0">Entra con el mismo correo en tu cel y en tu tablet para ver las mismas tareas en los dos. Lo que ya anotaste aquí se sube a tu cuenta.</p>
+<label class="fld" for="ae"><span>correo</span></label><input id="ae" class="in" type="email" autocomplete="email" inputmode="email" autocapitalize="off">
+<label class="fld" for="ap"><span>contraseña</span></label><input id="ap" class="in" type="password" autocomplete="current-password" minlength="6">
+<p id="am" style="color:var(--wine);font-weight:600;min-height:24px;margin:10px 0 0">${esc(msg||'')}</p>
+<div class="row"><button type="button" class="btn ghost" data-act="signup">crear cuenta</button><button class="btn" type="submit">${ic('check')}entrar</button></div>
+<p style="text-align:center;margin:14px 0 0"><button type="button" data-act="reset" style="background:none;border:0;color:var(--wine);font-weight:600;padding:10px">olvidé mi contraseña</button></p>`}</form>`);
+}
+async function authDo(kind){
+  const e=($('#ae')||{}).value?.trim(),p=($('#ap')||{}).value||'',am=$('#am');
+  const say=t=>{if(am)am.textContent=t};
+  try{
+    if(kind==='reset'){if(!e){say('escribe tu correo arriba');return}await FB.auth().sendPasswordResetEmail(e);say('te mandé un correo para cambiarla');return}
+    say('un momento…');
+    if(kind==='signup')await FB.auth().createUserWithEmailAndPassword(e,p);else await FB.auth().signInWithEmailAndPassword(e,p);
+    closeSheet();toast('¡listo! tus tareas se están sincronizando');
+  }catch(err){say(AUTHERR[err&&err.code]||'no se pudo, intenta otra vez')}
+}
 
 /* views */
 const view=()=>['agenda','materias'].includes(location.hash.slice(1))?location.hash.slice(1):'hoy';
@@ -320,7 +366,7 @@ const sec=(title,n,cls='',extra='')=>`<h2 class="sec ${cls}"><span>${title}</spa
 function hero(big,pink,msg,frame){
   const d=new Date();
   return `<section class="hero">${flower('blob b1')}${flower('blob b2')}
-<div class="kick"><span>mi lista</span><span>|</span><b>uni &amp; trabajo</b><svg class="fl" viewBox="0 0 100 100"><use href="#flower"/></svg><span id="sync" class="sync">${syncHTML()}</span></div>
+<div class="kick"><span>mi lista</span><span>|</span><b>uni &amp; trabajo</b><svg class="fl" viewBox="0 0 100 100"><use href="#flower"/></svg><button id="sync" class="sync" data-act="account">${syncHTML()}</button></div>
 <p class="frame"><i></i><i></i><i></i><i></i>${frame}</p>
 <h1 class="big">${big}</h1>
 <div class="pinkhl">${pink}</div>
@@ -442,6 +488,10 @@ document.addEventListener('click',e=>{
   else if(a==='delsubj'){const s=subjects.find(x=>x.id===editing);if(!s)return;const n=Object.values(tasks).filter(x=>x.subject===s.id&&!x.done).length;
     if(b.dataset.sure!=='1'&&n){b.dataset.sure='1';b.textContent='¿seguro? tiene '+n;return}
     const prev=subjects.slice();subjects=subjects.filter(x=>x.id!==s.id);if(filter===s.id)filter='all';closeSheet();saveSubjects();toast('materia eliminada',()=>{subjects=prev;saveSubjects()})}
+  else if(a==='account'){if(FB)accountSheet()}
+  else if(a==='signup')authDo('signup');
+  else if(a==='reset')authDo('reset');
+  else if(a==='logout'){FB.auth().signOut();closeSheet();toast('sesión cerrada, tus tareas siguen aquí')}
   else if(a==='undo'){const f=undo;undo=null;$('#toast').classList.remove('on');if(f)f()}
 });
 document.addEventListener('change',e=>{if(e.target.id==='td'&&draft){draft.date=e.target.value;$('#tdc').innerHTML=dateChips()}});
@@ -449,6 +499,7 @@ document.addEventListener('submit',e=>{
   e.preventDefault();
   if(e.target.id==='tf'){const title=$('#tt').value.trim();if(!title){$('#tt').focus();return}
     const t={...draft,title,notes:$('#tn').value.trim(),date:$('#td').value||''};const isNew=!editing;closeSheet();putTask(t);if(isNew)toast('tarea añadida para '+when(t.date))}
+  else if(e.target.id==='af')authDo('signin');
   else if(e.target.id==='sf'){const name=$('#sn').value.trim();if(!name){$('#sn').focus();return}
     const s={...draft,name};const i=subjects.findIndex(x=>x.id===s.id);subjects=i>=0?subjects.map(x=>x.id===s.id?s:x):[...subjects,s];closeSheet();saveSubjects()}
 });
